@@ -2383,6 +2383,13 @@ namespace AppManager.Core {
             var entry = new DesktopEntry(desktop_path);
             is_terminal = entry.terminal;
 
+            var effective_name = record.get_effective_name();
+            // A rename moves the .desktop shortcut itself to "<new name>.desktop". The
+            // rename lands before the manifest sync so the manifest's own-names follow
+            // the new file name.
+            desktop_path = rename_desktop_file_on_name_change(record, desktop_path,
+                entry.name ?? "", effective_name);
+
             var exec_target = resolve_exec_path_for_record(record);
 
             // Refresh the manifest before the Exec lines are written, so a launch racing
@@ -2395,7 +2402,6 @@ namespace AppManager.Core {
             var effective_args = record.get_effective_commandline_args();
             var effective_update_link = record.get_effective_update_link();
             var effective_web_page = record.get_effective_web_page();
-            var effective_name = record.get_effective_name();
 
             try {
                 var new_contents = rewrite_desktop(
@@ -2424,6 +2430,72 @@ namespace AppManager.Core {
             AppAutostart.sync_record(record);
             apply_record_customizations_to_sub_desktops(record);
             refresh_bin_launcher_for_record(record, exec_target);
+        }
+
+        /**
+         * Turns an app name into a .desktop file stem. '/' is the only character a
+         * filename cannot carry, and a leading dot would hide the entry from the menu.
+         */
+        private static string desktop_stem_for_name(string name) {
+            var builder = new StringBuilder();
+            for (int i = 0; i < name.length; i++) {
+                char ch = name[i];
+                if (ch == '\0') {
+                    break;
+                }
+                if (ch == '/') {
+                    ch = '_';
+                }
+                builder.append_c(ch);
+            }
+            var stem = builder.str.strip();
+            while (stem.has_prefix(".")) {
+                stem = stem.substring(1);
+            }
+            return stem;
+        }
+
+        /**
+         * Renames the installed .desktop shortcut to "<new name>.desktop" when the app's
+         * effective name changed since the entry was last written (a rename in the
+         * details window, including restoring the original name). Edits that leave the
+         * name alone keep the installed filename. Returns the path to write the updated
+         * contents to afterwards.
+         */
+        private string rename_desktop_file_on_name_change(InstallationRecord record, string current_desktop_path, string previous_name, string effective_name) {
+            if (effective_name.strip() == "" || previous_name.strip() == effective_name.strip()) {
+                return current_desktop_path;
+            }
+            var stem = desktop_stem_for_name(effective_name);
+            if (stem == "") {
+                return current_desktop_path;
+            }
+            var desired_basename = "%s.desktop".printf(stem);
+            if (Path.get_basename(current_desktop_path) == desired_basename) {
+                return current_desktop_path;
+            }
+            // Never clobber another app's entry that already uses the new name.
+            var desired_path = Utils.FileUtils.unique_path(
+                Path.build_filename(Path.get_dirname(current_desktop_path), desired_basename));
+            if (desired_path == current_desktop_path) {
+                return current_desktop_path;
+            }
+            try {
+                File.new_for_path(current_desktop_path).move(
+                    File.new_for_path(desired_path), FileCopyFlags.NONE, null, null);
+            } catch (Error e) {
+                warning("Failed to rename desktop file %s to %s: %s", current_desktop_path, desired_path, e.message);
+                return current_desktop_path;
+            }
+            // The autostart entry is named after the desktop file: drop the stale one,
+            // the sync_record() at the end of apply_record_customizations_to_desktop
+            // writes the new one.
+            AppAutostart.remove(current_desktop_path);
+            record.desktop_file = desired_path;
+            registry.persist(false);
+            update_desktop_database();
+            debug("Renamed desktop shortcut %s -> %s", current_desktop_path, desired_path);
+            return desired_path;
         }
 
         /**
